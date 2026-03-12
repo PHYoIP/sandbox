@@ -1,0 +1,23 @@
+{
+    "configurations": [
+        {
+            "name": "IntelliSense helper",
+            "includePath": [
+                //"${workspaceFolder}/src",
+                "${workspaceFolder}/common/include",
+                "${workspaceFolder}/common/util",
+                "${workspaceFolder}/protocol/include",
+            ],
+            "defines": [
+                //"__unix__",
+                //"__linux__",
+                //"_GNU_SOURCE",
+                "_DEBUG",
+                "CONFIG_LOG_MAX_LEVEL=4",
+            ],
+            //"compilerPath": "",
+            //"cppStandard": "c++17",
+        }
+    ],
+    "version": 4
+}

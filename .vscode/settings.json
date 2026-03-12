@@ -1,0 +1,8 @@
+{
+    "[c][cpp]": {
+        "editor.formatOnSave": true,
+    },
+    "files.associations": {
+        "*.doxc": "c",
+    }
+}
