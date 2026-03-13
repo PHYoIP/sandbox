@@ -11,8 +11,10 @@ copyright       GPL-3.0 - Copyright (c) 2026 Oliver Blaser
 #include <string>
 
 #include "common/ansi-esc.h"
+#include "common/socket.h"
 #include "common/windows.h"
 #include "common/winsock.h"
+#include "util/time.h"
 
 #include <phyoip/protocol/cmp.h>
 
@@ -46,6 +48,22 @@ using std::endl;
 
 
 
+enum ERRORCODE
+{
+    EC_OK = 0,
+    EC_ERROR = 1,
+
+    EC__begin_ = 79,
+
+    // EC_ = EC__begin_,
+
+    EC__end_,
+    EC__max_ = 113,
+};
+static_assert(EC__end_ <= EC__max_, "too many error codes defined");
+
+
+
 static void printHelp();
 
 static uint16_t atoct(const std::string& str);
@@ -54,6 +72,8 @@ static uint16_t atoct(const std::string& str);
 
 int main(int argc, char** argv)
 {
+    int err;
+
     ansi::initEscapeCodes(true);
 #ifdef _WIN32
     windows::enableVTProcessing();
@@ -62,27 +82,54 @@ int main(int argc, char** argv)
     if (argc != 4)
     {
         printHelp();
-        return 1;
+        return EC_ERROR;
     }
 
 
 
     const uint16_t clientType = atoct(argv[1]);
     const uint16_t port = std::atoi(argv[3]);
-    struct in_addr addr;
-    if ((clientType == 0) || (port == 0) || (1 != inet_pton(AF_INET, argv[2], &addr)))
+    struct sockaddr_in hostaddr;
+    memset(&hostaddr, 0, sizeof(hostaddr));
+    hostaddr.sin_family = AF_INET;
+    hostaddr.sin_port = htons(port);
+    if ((clientType == 0) || (port == 0) || (1 != inet_pton(hostaddr.sin_family, argv[2], &hostaddr.sin_addr)))
     {
         printHelp();
-        return 1;
+        return EC_ERROR;
     }
 
 
 
-    LOG_WRN("0x%04x 0x%08x %i", (int)clientType, ntohl(addr.s_addr), (int)port);
+    const sockfd_t sockfd = socket(AF_INET, (SOCK_STREAM | SOCK_NONBLOCK), IPPROTO_TCP);
+    if (sockfd < 0)
+    {
+        LOG_ERR_SOCKET("socket() failed");
+        return EC_ERROR;
+    }
+
+    // TODO win check non-blocking
+    do {
+        err = connect(sockfd, (struct sockaddr*)(&hostaddr), sizeof(hostaddr));
+        if (err) { UTIL_sleep_ms(100); }
+    }
+    while (err && ((errno == EINPROGRESS) || (errno == EALREADY)));
+    if (err)
+    {
+        LOG_ERR_SOCKET("connect() failed");
+        if (0 != sockclose(sockfd)) { LOG_ERR_SOCKET("close(sockfd) failed"); }
+        return EC_ERROR;
+    }
 
 
 
-    return 0;
+    //
+
+
+
+    if (0 != sockclose(sockfd)) { LOG_ERR_SOCKET("close(sockfd) failed"); }
+
+    return EC_OK;
 }
 
 
