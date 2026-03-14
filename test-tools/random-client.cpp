@@ -7,8 +7,10 @@ copyright       GPL-3.0 - Copyright (c) 2026 Oliver Blaser
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 #include <iostream>
 #include <string>
+#include <vector>
 
 #include "common/ansi-esc.h"
 #include "common/socket.h"
@@ -19,6 +21,7 @@ copyright       GPL-3.0 - Copyright (c) 2026 Oliver Blaser
 
 #include <phyoip/protocol/cmp.h>
 #include <phyoip/protocol/phyoip.h>
+#include <phyoip/protocol/uart.h>
 
 #ifdef _WIN32
 
@@ -35,6 +38,7 @@ copyright       GPL-3.0 - Copyright (c) 2026 Oliver Blaser
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #endif // Windows / *nix
@@ -50,6 +54,20 @@ using std::cout;
 using std::endl;
 
 
+
+enum class Direction
+{
+    ingress,
+    egress,
+};
+
+enum CONNSTATE
+{
+    CONN_REGISTER = 0,
+    CONN_OK,
+    CONN_DELIST,
+    CONN_ERROR,
+};
 
 enum ERRORCODE
 {
@@ -67,10 +85,8 @@ static_assert(EC__end_ <= EC__max_, "too many error codes defined");
 
 
 
-constexpr uint8_t phyoipHdrIdentifier[] = PHYOIP_HDR_IDENTIFIER_INITIALIZER_LIST;
-
-
-
+static uint16_t clientType;
+static int connState;
 static int terminateSignal;
 static uint8_t rxBuffer[1024];
 static uint8_t txBuffer[1024];
@@ -86,6 +102,12 @@ static void task();
 static void handleReceivedData(const uint8_t* data, size_t count);
 static void handleCmp(const uint8_t* data, size_t count);
 static void handleUart(const uint8_t* data, size_t count);
+static int sendPhyoip(uint8_t proto, const uint8_t* data, size_t count);
+static int sendCmp(uint8_t type, const uint8_t* data, size_t count);
+static int sendCmpRegister(uint16_t clientType);
+static int sendCmpPeerInfo();
+static int sendUart(const uint8_t* data, size_t count, const Direction& dir);
+static int sendUartRandAscii(const Direction& dir);
 
 
 
@@ -110,7 +132,7 @@ int main(int argc, char** argv)
         return EC_ERROR;
     }
 
-    const uint16_t clientType = atoct(argv[1]);
+    clientType = atoct(argv[1]);
     const uint16_t port = std::atoi(argv[3]);
     struct sockaddr_in hostaddr;
     memset(&hostaddr, 0, sizeof(hostaddr));
@@ -176,6 +198,7 @@ int main(int argc, char** argv)
     // process
     //
 
+    connState = CONN_REGISTER;
     terminateSignal = 0;
     txCount = 0;
 
@@ -309,30 +332,47 @@ void task()
         S_init = 0,
         S_awaitAccept,
         S_idle,
+        S_send,
     };
 
     static int state = 0;
 
+    int err;
+
     switch (state)
     {
     case S_init:
+        srand(time(NULL));
 
-        // memccpy(txBuffer, phyoipHdrIdentifier, PHYOIP_HDR_IDENTIFIER_SIZE, 1);
-        // txCount = PHYOIP_HDR_IDENTIFIER_SIZE;
-
-        {
-            const char tmp[] = "Hello World";
-            strcpy((char*)txBuffer, tmp);
-            txCount = strlen(tmp);
-        }
-
-        state = S_awaitAccept;
+        err = sendCmpRegister(clientType);
+        if (!err) { state = S_awaitAccept; }
         break;
 
     case S_awaitAccept:
+        if (connState == CONN_OK) { state = S_idle; }
+        else if (connState == CONN_ERROR) { terminateSignal = 1; }
         break;
 
     case S_idle:
+        if (0) { sendCmpPeerInfo(); }
+        break;
+
+    case S_send:
+
+        if ((clientType == PHYOIP_CT_RW) || //
+            (clientType == PHYOIP_CT_WOE))  //
+        {
+            err = sendUartRandAscii(Direction::egress);
+        }
+        else if ((clientType == PHYOIP_CT_GW) || //
+                 (clientType == PHYOIP_CT_WOI))  //
+        {
+            err = sendUartRandAscii(Direction::ingress);
+        }
+        else { err = 0; }
+
+        if (!err) { state = S_idle; }
+
         break;
 
     default:
@@ -344,8 +384,6 @@ void task()
 
 void handleReceivedData(const uint8_t* data, size_t count)
 {
-    LOG_DBG_HD(data, count, "TODO process received data:");
-
     handleCmp(data, count);
     handleUart(data, count);
 }
@@ -361,6 +399,194 @@ void handleUart(const uint8_t* data, size_t count)
     (void)data;
     (void)count;
 }
+
+int sendPhyoip(uint8_t proto, const uint8_t* data, size_t count)
+{
+    if (txCount)
+    {
+        LOG_ERR("last send not completed");
+        return -(__LINE__);
+    }
+
+    constexpr uint8_t dataoffs = sizeof(struct phyoiphdr);
+    constexpr uint8_t identifier[] = PHYOIP_HDR_IDENTIFIER_INITIALIZER_LIST;
+
+    struct phyoiphdr* const hdr = (struct phyoiphdr*)(txBuffer);
+    for (size_t i = 0; i < PHYOIP_HDR_IDENTIFIER_SIZE; ++i) { hdr->identifier[i] = identifier[i]; }
+    hdr->vermaj = PHYOIP_PROTOCOL_VERSION_MAJ;
+    hdr->vermin = PHYOIP_PROTOCOL_VERSION_MIN;
+    hdr->hsize = dataoffs;
+    hdr->proto = proto;
+
+
+
+    if (count > (SIZEOF_ARRAY(txBuffer) - dataoffs))
+    {
+        LOG_ERR("%s can't send %zu bytes of data", UTIL__FUNCSIG__, count);
+        return -(__LINE__);
+    }
+
+    if (!data) { count = 0; }
+    for (size_t i = 0; i < count; ++i) { txBuffer[dataoffs + i] = *(data + i); }
+
+    txCount = dataoffs + count;
+
+    if (proto != PHYOIP_PROTO_UART || 1) { LOG_DBG_HD(txBuffer, txCount, "sendPhyoip():"); }
+
+    return 0;
+}
+
+int sendCmp(uint8_t type, const uint8_t* data, size_t count)
+{
+    if (count > UINT16_MAX)
+    {
+        LOG_ERR("%s can't send %zu bytes of data", UTIL__FUNCSIG__, count);
+        return -(__LINE__);
+    }
+
+    constexpr uint8_t dataoffs = sizeof(struct phyoip_cmphdr);
+    std::vector<uint8_t> buffer(dataoffs + count, 0);
+
+    struct phyoip_cmphdr* const hdr = (struct phyoip_cmphdr*)buffer.data();
+    hdr->hsize = dataoffs;
+    hdr->dsize = htons((uint16_t)count);
+    hdr->type = type;
+
+    if (!data) { count = 0; }
+    for (size_t i = 0; i < count; ++i) { buffer[dataoffs + i] = *(data + i); }
+
+    return sendPhyoip(PHYOIP_PROTO_CMP, buffer.data(), buffer.size());
+}
+
+int sendCmpRegister(uint16_t clientType)
+{
+    constexpr char dbgString[] = "CMP register";
+    constexpr size_t dbgOffs = sizeof(struct phyoip_cmpreg) + 10;
+
+    uint8_t buffer[dbgOffs + sizeof(dbgString)];
+    memset(buffer, 0, sizeof(buffer));
+
+    struct phyoip_cmpreg* const reg = (struct phyoip_cmpreg*)buffer;
+    reg->proto = PHYOIP_PROTO_UART;
+    reg->clitype = htons(clientType);
+
+    static_assert(sizeof(struct phyoip_cmpreg) <= dbgOffs);
+    strcpy((char*)buffer + dbgOffs, dbgString);
+
+    return sendCmp(PHYOIP_CMP_REGISTER, buffer, SIZEOF_ARRAY(buffer));
+}
+
+int sendCmpPeerInfo()
+{
+    uint16_t supplier = (uint16_t)(rand() % 4);
+    if (supplier != PHYOIP_SUPPLIER_PHYOIP) { supplier += PHYOIP_SUPPLIER_UNREGMIN; }
+
+    constexpr char name[] = "PHYoIP Test - Random Client";
+    constexpr char description[] = "PHYoIP client sending random data messages for testing";
+
+    constexpr uint16_t nameoffs = sizeof(struct phyoip_cmppi);
+    constexpr uint16_t descoffs = sizeof(struct phyoip_cmppi) + sizeof(name);
+
+    uint8_t buffer[sizeof(struct phyoip_cmppi) + sizeof(name) + sizeof(description)];
+    memset(buffer, 0, sizeof(buffer));
+
+    struct phyoip_cmppi* const info = (struct phyoip_cmppi*)buffer;
+    info->proto = PHYOIP_PROTO_UART;
+    info->supplier = htons(supplier);
+    info->nameoffs = htons(nameoffs);
+    info->version.v.maj = 1;
+    info->version.v.min = 0;
+    info->veroffs = 0;
+    info->descoffs = htons(descoffs);
+
+    strcpy((char*)buffer + nameoffs, name);
+    strcpy((char*)buffer + descoffs, description);
+
+    return sendCmp(PHYOIP_CMP_PEERINFO, buffer, SIZEOF_ARRAY(buffer));
+}
+
+#ifdef _WIN32
+// needs at least C++17
+void clock_gettime_CLOCK_REALTIME(struct timespec* tspec)
+{
+    // number of 100ns intervals since 1601-01-01T00:00:00Z
+    FILETIME filetime;
+    GetSystemTimeAsFileTime(filetime);
+
+    int64_t t = filetime.dwHighDateTime;
+    t <<= 32;
+    t |= filetime.dwLowDateTime;
+
+    t -= 116444736000000000ll; // shift to UNIX epoch
+
+    tspec->tv_sec = (time_t)(t / 10000000ll);
+    tspec->tv_nsec = (int32_t)((t % 10000000ll) * 100ll);
+}
+#endif
+
+int sendUart(const uint8_t* data, size_t count, const Direction& dir)
+{
+    if (count > UINT16_MAX)
+    {
+        LOG_ERR("%s can't send %zu bytes of data", UTIL__FUNCSIG__, count);
+        return -(__LINE__);
+    }
+
+    if (!data)
+    {
+        LOG_ERR("%s data is NULL", UTIL__FUNCSIG__);
+        return -(__LINE__);
+    }
+
+    constexpr uint8_t dataoffs = sizeof(struct phyoip_uarthdr);
+    std::vector<uint8_t> buffer(dataoffs + count, 0);
+
+    struct timespec tspec;
+#ifdef _WIN32
+    clock_gettime_CLOCK_REALTIME(&tspec);
+#else
+    clock_gettime(CLOCK_REALTIME, &tspec);
+#endif
+
+    struct phyoip_uarthdr* const hdr = (struct phyoip_uarthdr*)buffer.data();
+    hdr->hsize = dataoffs;
+    hdr->dsize = htons((uint16_t)count);
+    hdr->timestamp = htonll((int64_t)tspec.tv_sec);
+    hdr->nsec = htonl(tspec.tv_nsec);
+    hdr->ingress = (dir == Direction::ingress ? 1 : 0);
+
+    for (size_t i = 0; i < count; ++i) { buffer[dataoffs + i] = *(data + i); }
+
+    return sendPhyoip(PHYOIP_PROTO_UART, buffer.data(), buffer.size());
+}
+
+int sendUartRandAscii(const Direction& dir)
+{
+    constexpr uint8_t alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                   "abcdefghijklmnopqrstuvwxyz"
+                                   "0123456789"
+                                   ",;.:-_=";
+
+    static uint64_t msgid = 100;
+    const std::string base = '$' + std::to_string(msgid) + ';';
+
+    std::vector<uint8_t> buffer(base.begin(), base.end());
+
+    const size_t n = 5 + (rand() % 20);
+    for (size_t i = 0; i < n; ++i)
+    {
+        const int idx = (rand() % (sizeof(alphabet) - 1)); // don't include the null terminator of the alphabet
+        buffer.push_back(alphabet[idx]);
+    }
+
+    buffer.push_back('\n');
+
+    return sendUart(buffer.data(), buffer.size(), dir);
+}
+
+
+
+static_assert((PHYOIP_PROTOCOL_VERSION_MAJ == 0) && (PHYOIP_PROTOCOL_VERSION_MIN == 1));
 
 
 
