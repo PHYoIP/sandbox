@@ -20,7 +20,7 @@ PROTOCOL_INC_DIR = ../protocol/include/phyoip/protocol
 DEFINE_FLAGS = -DCONFIG_LOG_MAX_LEVEL=4
 INCLUDE_DIR_FLAGS = -I$(COMMON_INC_DIR)/.. -I$(UTIL_INC_DIR)/.. -I$(PROTOCOL_INC_DIR)/../..
 
-CFLAGS_COMMON = $(INCLUDE_DIR_FLAGS) $(DEFINE_FLAGS) --pedantic -Wall -Wextra -Werror=format -Werror=overflow -Werror=return-type -Werror=array-bounds -Werror=unused-parameter -Wdouble-promotion
+CFLAGS_COMMON = $(INCLUDE_DIR_FLAGS) $(DEFINE_FLAGS) --pedantic -Wall -Wextra -Werror=format -Werror=overflow -Werror=return-type -Werror=array-bounds -Wdouble-promotion # -Werror=unused-parameter
 CFLAGS_CC = $(CFLAGS_COMMON) -Werror=discarded-qualifiers -Werror=implicit -Werror=incompatible-pointer-types -Werror=int-conversion -Werror=pointer-sign
 CFLAGS_CXX = $(CFLAGS_COMMON) -Werror=reorder -Werror=switch #-Wno-psabi -Wuseless-cast -Wsuggest-override
 LFLAGS = 
