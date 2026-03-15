@@ -83,6 +83,8 @@ enum ERRORCODE
 };
 static_assert(EC__end_ <= EC__max_, "too many error codes defined");
 
+constexpr uint8_t phyoiphdrIdentifier[] = PHYOIP_HDR_IDENTIFIER_INITIALIZER_LIST;
+
 
 
 static uint16_t clientType;
@@ -91,6 +93,7 @@ static int terminateSignal;
 static uint8_t rxBuffer[1024];
 static uint8_t txBuffer[1024];
 static size_t txCount;
+static bool peerInfoRequested;
 
 
 
@@ -99,8 +102,12 @@ static void printHelp();
 static uint16_t atoct(const std::string& str);
 
 static void task();
+static int taskReceive(const sockfd_t sockfd);
+static int taskSend(const sockfd_t sockfd);
 static void handleReceivedData(const uint8_t* data, size_t count);
 static void handleCmp(const uint8_t* data, size_t count);
+static void handleCmpPeerInfo(const uint8_t* data, size_t count);
+static void handleCmpAck(const uint8_t* data, size_t count);
 static void handleUart(const uint8_t* data, size_t count);
 static int sendPhyoip(uint8_t proto, const uint8_t* data, size_t count);
 static int sendCmp(uint8_t type, const uint8_t* data, size_t count);
@@ -201,84 +208,20 @@ int main(int argc, char** argv)
     connState = CONN_REGISTER;
     terminateSignal = 0;
     txCount = 0;
+    peerInfoRequested = false;
 
     while (!terminateSignal)
     {
         task();
 
-        static ssize_t res = 0;
-        static size_t txIdx = 0;
+        if (0 != taskReceive(sockfd)) { return EC_ERROR; }
+        if (0 != taskSend(sockfd)) { return EC_ERROR; }
 
-        // receive
-        res = recv(sockfd, (char*)rxBuffer, sizeof(rxBuffer), 0);
-        if (res == 0)
-        {
-#if 0 
-            if (terminateSignal) // race condition between handling `PHYOIP_CMP_DELIST` and the server closing the connection
-            {
-                continue;
-            }
-            else
-#endif
-            {
-                LOG_ERR("the server closed the connection unexpectedly");
-                if (0 != sockclose(sockfd)) { LOG_ERR_SOCKET("close(sockfd) failed"); }
-                return EC_ERROR;
-            }
-        }
-        else if (res < 0)
-        {
-            if (
-#ifdef _WIN32
-                (WSAGetLastError() != WSAEWOULDBLOCK)
-#else
-                (errno != EAGAIN) && (errno != EWOULDBLOCK)
-#endif
-            )
-            {
-                LOG_ERR_SOCKET("recv() failed");
-                if (0 != sockclose(sockfd)) { LOG_ERR_SOCKET("close(sockfd) failed"); }
-                return EC_ERROR;
-            }
-        }
-        else { handleReceivedData(rxBuffer, (size_t)res); }
-
-        // transmit
-        if (txCount)
-        {
-            res = send(sockfd, (char*)txBuffer + txIdx, txCount, 0); // on MSW `txCount` gets implicitly cast to `int`
-            if (res < 0)
-            {
-                if (
-#ifdef _WIN32
-                    (WSAGetLastError() != WSAEWOULDBLOCK)
-#else
-                    (errno != EAGAIN) && (errno != EWOULDBLOCK)
-#endif
-                )
-                {
-                    LOG_ERR_SOCKET("send() failed");
-                    if (0 != sockclose(sockfd)) { LOG_ERR_SOCKET("close(sockfd) failed"); }
-                    return EC_ERROR;
-                }
-            }
-            else
-            {
-                size_t n = (size_t)res;
-                if (n > txCount)
-                {
-                    LOG_ERR("written %zu of %zu bytes", n, txCount);
-                    n = txCount; // clamp for correct math below
-                }
-
-                txIdx += n;
-                txCount -= n;
-            }
-        }
-        else { txIdx = 0; }
-
-        // thread sleep
         if (!txCount) { UTIL_sleep_us(100); }
+
+#if 1 // testing send PHYOIP_CMP_DELIST on exit
+        if (connState == CONN_OK) { break; }
+#endif
     }
 
 
@@ -286,6 +229,23 @@ int main(int argc, char** argv)
     //
     // exit
     //
+
+    // send PHYOIP_CMP_DELIST if needed
+    if (connState == CONN_OK)
+    {
+        int delistState = 0;
+
+        while (delistState < 2)
+        {
+            if (delistState == 0)
+            {
+                constexpr uint8_t dbgString[] = "             CMP delist";
+                if (0 == sendCmp(PHYOIP_CMP_DELIST, dbgString, sizeof(dbgString))) { delistState = 1; }
+            }
+
+            if (0 != taskSend(sockfd)) { return EC_ERROR; }
+        }
+    }
 
     if (0 != sockclose(sockfd)) { LOG_ERR_SOCKET("close(sockfd) failed"); }
 
@@ -336,25 +296,44 @@ void task()
     };
 
     static int state = 0;
+    static time_t tAction = 0;
 
     int err;
+    const time_t tNow = time(NULL);
 
     switch (state)
     {
     case S_init:
-        srand(time(NULL));
+        srand(tNow);
 
         err = sendCmpRegister(clientType);
-        if (!err) { state = S_awaitAccept; }
+        if (!err)
+        {
+            tAction = tNow;
+            state = S_awaitAccept;
+        }
         break;
 
     case S_awaitAccept:
         if (connState == CONN_OK) { state = S_idle; }
         else if (connState == CONN_ERROR) { terminateSignal = 1; }
+        else if ((tNow - tAction) >= 10) { terminateSignal = 1; } // register timeout
         break;
 
     case S_idle:
-        if (0) { sendCmpPeerInfo(); }
+
+        if ((tNow - tAction) >= 2)
+        {
+            tAction = tNow;
+            state = S_send;
+        }
+
+        if (peerInfoRequested)
+        {
+            err = sendCmpPeerInfo();
+            if (!err) { peerInfoRequested = false; }
+        }
+
         break;
 
     case S_send:
@@ -382,22 +361,274 @@ void task()
     }
 }
 
+int taskReceive(const sockfd_t sockfd)
+{
+    const ssize_t res = recv(sockfd, (char*)rxBuffer, sizeof(rxBuffer), 0);
+    if (res == 0)
+    {
+#if 0 
+            if (terminateSignal) // race condition between handling `PHYOIP_CMP_DELIST` and the server closing the connection
+            {
+                continue;
+            }
+            else
+#endif
+        {
+            LOG_ERR("the server closed the connection unexpectedly");
+            if (0 != sockclose(sockfd)) { LOG_ERR_SOCKET("close(sockfd) failed"); }
+            return -(__LINE__);
+        }
+    }
+    else if (res < 0)
+    {
+        if (
+#ifdef _WIN32
+            (WSAGetLastError() != WSAEWOULDBLOCK)
+#else
+            (errno != EAGAIN) && (errno != EWOULDBLOCK)
+#endif
+        )
+        {
+            LOG_ERR_SOCKET("recv() failed");
+            if (0 != sockclose(sockfd)) { LOG_ERR_SOCKET("close(sockfd) failed"); }
+            return -(__LINE__);
+        }
+    }
+    else { handleReceivedData(rxBuffer, (size_t)res); }
+
+    return 0;
+}
+
+int taskSend(const sockfd_t sockfd)
+{
+    static size_t txIdx = 0;
+
+    // transmit
+    if (txCount)
+    {
+        const ssize_t res = send(sockfd, (char*)txBuffer + txIdx, txCount, 0); // on MSW `txCount` gets implicitly cast to `int`
+        if (res < 0)
+        {
+            if (
+#ifdef _WIN32
+                (WSAGetLastError() != WSAEWOULDBLOCK)
+#else
+                (errno != EAGAIN) && (errno != EWOULDBLOCK)
+#endif
+            )
+            {
+                LOG_ERR_SOCKET("send() failed");
+                if (0 != sockclose(sockfd)) { LOG_ERR_SOCKET("close(sockfd) failed"); }
+                return -(__LINE__);
+            }
+        }
+        else
+        {
+            size_t n = (size_t)res;
+            if (n > txCount)
+            {
+                LOG_ERR("written %zu of %zu bytes", n, txCount);
+                n = txCount; // clamp for correct math below
+            }
+
+            txIdx += n;
+            txCount -= n;
+        }
+    }
+    else { txIdx = 0; }
+
+    return 0;
+}
+
 void handleReceivedData(const uint8_t* data, size_t count)
 {
-    handleCmp(data, count);
-    handleUart(data, count);
+    if (count < sizeof(struct phyoiphdr))
+    {
+        LOG_WRN_HD(data, count, "dropping non PHYoIP packet");
+        return;
+    }
+
+    const struct phyoiphdr* const hdr = (const struct phyoiphdr*)(data);
+
+    for (size_t i = 0; i < PHYOIP_HDR_IDENTIFIER_SIZE; ++i)
+    {
+        if (hdr->identifier[i] != phyoiphdrIdentifier[i])
+        {
+            LOG_WRN_HD(data, count, "dropping non PHYoIP packet");
+            return;
+        }
+    }
+
+    if (hdr->vermaj == 0) // development phase
+    {
+        // maj and min changes can't be differentiated
+        if (hdr->vermin != PHYOIP_PROTOCOL_VERSION_MIN)
+        {
+            LOG_ERR("incompatible protocol version %i.%i, expected %i.%i", (int)(hdr->vermaj), (int)(hdr->vermin), (int)(PHYOIP_PROTOCOL_VERSION_MAJ),
+                    (int)(PHYOIP_PROTOCOL_VERSION_MIN));
+            terminateSignal = 1;
+            return;
+        }
+    }
+    else // as soon as the development phase is over, only this is needed
+    {
+        if (hdr->vermaj != PHYOIP_PROTOCOL_VERSION_MAJ)
+        {
+            LOG_ERR("incompatible protocol version %i.%i, expected %i.%i", (int)(hdr->vermaj), (int)(hdr->vermin), (int)(PHYOIP_PROTOCOL_VERSION_MAJ),
+                    (int)(PHYOIP_PROTOCOL_VERSION_MIN));
+            terminateSignal = 1;
+            return;
+        }
+    }
+
+    const size_t hsize = hdr->hsize;
+    const uint8_t proto = hdr->proto;
+
+    if (proto == PHYOIP_PROTO_CMP) { handleCmp(data + hsize, count - hsize); }
+    else if (proto == PHYOIP_PROTO_UART) { handleUart(data + hsize, count - hsize); }
+    else
+    {
+        LOG_ERR("can't handle protocol 0x%02i", (int)proto);
+        terminateSignal = 1;
+    }
 }
 
 void handleCmp(const uint8_t* data, size_t count)
 {
-    (void)data;
-    (void)count;
+    if (count < sizeof(struct phyoip_cmphdr))
+    {
+        LOG_ERR_HD(data, count, "invalid PHYoIP CMP packet");
+        terminateSignal = 1;
+        return;
+    }
+
+    const struct phyoip_cmphdr* const hdr = (const struct phyoip_cmphdr*)(data);
+    const size_t hsize = hdr->hsize;
+    const size_t dsize = ntohs(hdr->dsize);
+    const uint8_t type = hdr->type;
+
+    if (count < (hsize + dsize))
+    {
+        LOG_ERR("less data than expected packet size (%zu) < hsize (%zu) + dsize (%zu)", count, hsize, dsize);
+        return;
+    }
+
+    if (type == PHYOIP_CMP_REQPEERINFO) { peerInfoRequested = true; }
+    else if (type == PHYOIP_CMP_PEERINFO) { handleCmpPeerInfo(data + hsize, count - hsize); }
+    else if (type == PHYOIP_CMP_REGISTER) { LOG_WRN("client can't handle PHYOIP_CMP_REGISTER"); }
+    else if (type == PHYOIP_CMP_ACK) { handleCmpAck(data + hsize, count - hsize); }
+    else if (type == PHYOIP_CMP_DELIST)
+    {
+        connState = CONN_DELIST;
+        terminateSignal = 1;
+    }
+    else if (type == PHYOIP_CMP_XENV) { /* nop */ }
+    else { LOG_WRN("dropping unknown CMP type 0x%02x", (int)type); }
+}
+
+void handleCmpPeerInfo(const uint8_t* data, size_t count)
+{
+    if (count < sizeof(struct phyoip_cmppi))
+    {
+        LOG_ERR_HD(data, count, "invalid PHYoIP CMP peer info packet");
+        terminateSignal = 1;
+        return;
+    }
+
+    const struct phyoip_cmppi* const info = (const struct phyoip_cmppi*)(data);
+    const uint8_t proto = info->proto;
+    const uint16_t supplier = ntohs(info->supplier);
+    const size_t nameoffs = ntohs(info->nameoffs);
+    const uint8_t vMaj = info->version.v.maj;
+    const uint8_t vMin = info->version.v.min;
+    const size_t veroffs = ntohs(info->veroffs);
+    const size_t descoffs = ntohs(info->descoffs);
+
+    LOG_INF("peer info, proto: 0x%02x, supplier: 0x%04x", (int)proto, (int)supplier);
+    LOG_INF("name:     %s", (data + nameoffs));
+    LOG_INF("version:  %i.%i %s", (int)vMaj, (int)vMin, (veroffs ? (char*)(data + veroffs) : ""));
+    if (descoffs) { LOG_INF("descr:    %s", (data + descoffs)); }
+}
+
+void handleCmpAck(const uint8_t* data, size_t count)
+{
+    if (count < sizeof(struct phyoip_cmpack))
+    {
+        LOG_ERR_HD(data, count, "invalid PHYoIP CMP acknowledge packet");
+        terminateSignal = 1;
+        return;
+    }
+
+    const struct phyoip_cmpack* const ack = (const struct phyoip_cmpack*)(data);
+    const uint8_t status = ack->status;
+
+    if (status == PHYOIP_ACK_OK) { connState = CONN_OK; }
+    else
+    {
+        LOG_ERR("server NAK (0x%02x)", (int)status);
+        connState = CONN_ERROR;
+    }
 }
 
 void handleUart(const uint8_t* data, size_t count)
 {
-    (void)data;
-    (void)count;
+    if (count < sizeof(struct phyoip_uarthdr))
+    {
+        LOG_ERR_HD(data, count, "invalid PHYoIP UART packet");
+        terminateSignal = 1;
+        return;
+    }
+
+    const struct phyoip_uarthdr* const uart = (const struct phyoip_uarthdr*)(data);
+    const size_t hsize = uart->hsize;
+    const size_t dsize = ntohs(uart->dsize);
+    const time_t tUnix = ntohll(uart->timestamp);
+    const uint32_t tUsec = ntohl(uart->nsec) / 1000;
+    const bool isIngress = (uart->ingress != 0);
+
+    if (!(clientType & PHYOIP_CTROLE_SLAVE) && !isIngress)
+    {
+        LOG_ERR("server error: client 0x%04x can't receive egress packet", (int)clientType);
+        connState = CONN_ERROR; // to omit sending delist, so server logs an error
+        terminateSignal = 1;
+    }
+
+    if (!(clientType & PHYOIP_CTROLE_MASTER) && isIngress)
+    {
+        LOG_ERR("server error: client 0x%04x can't receive ingress packet", (int)clientType);
+        connState = CONN_ERROR; // to omit sending delist, so server logs an error
+        terminateSignal = 1;
+    }
+
+    const char* tcol; // timestamp colour
+    const char* dcol; // data colour
+    const char* resetCol;
+    if (ansi::escEnabled())
+    {
+        if (isIngress)
+        {
+            tcol = "\033[39;48;5;120m";
+            dcol = "\033[38;5;120;49m";
+            resetCol = "\033[39m";
+        }
+        else
+        {
+            tcol = "\033[39;48;5;210m";
+            dcol = "\033[38;5;210;49m";
+            resetCol = "\033[39m";
+        }
+    }
+    else
+    {
+        tcol = "";
+        dcol = "";
+        resetCol = "";
+    }
+
+    const char* tStr = "HH::MM::SS.mmm.uuu";
+    const char* dataStr = "#### DATA ####";
+
+    printf("%s %s %c %s %s%s\n", tcol, tStr, (isIngress ? 'i' : 'e'), dcol, dataStr, resetCol);
 }
 
 int sendPhyoip(uint8_t proto, const uint8_t* data, size_t count)
@@ -409,10 +640,9 @@ int sendPhyoip(uint8_t proto, const uint8_t* data, size_t count)
     }
 
     constexpr uint8_t dataoffs = sizeof(struct phyoiphdr);
-    constexpr uint8_t identifier[] = PHYOIP_HDR_IDENTIFIER_INITIALIZER_LIST;
 
     struct phyoiphdr* const hdr = (struct phyoiphdr*)(txBuffer);
-    for (size_t i = 0; i < PHYOIP_HDR_IDENTIFIER_SIZE; ++i) { hdr->identifier[i] = identifier[i]; }
+    for (size_t i = 0; i < PHYOIP_HDR_IDENTIFIER_SIZE; ++i) { hdr->identifier[i] = phyoiphdrIdentifier[i]; }
     hdr->vermaj = PHYOIP_PROTOCOL_VERSION_MAJ;
     hdr->vermin = PHYOIP_PROTOCOL_VERSION_MIN;
     hdr->hsize = dataoffs;
