@@ -1,6 +1,6 @@
 /*
 author          Oliver Blaser
-date            14.03.2026
+date            16.03.2026
 copyright       GPL-3.0 - Copyright (c) 2026 Oliver Blaser
 */
 
@@ -509,7 +509,8 @@ void handleCmp(const uint8_t* data, size_t count)
 
     if (count < (hsize + dsize))
     {
-        LOG_ERR("less data than expected packet size (%zu) < hsize (%zu) + dsize (%zu)", count, hsize, dsize);
+        LOG_ERR("less data than expected in CMP packet, size (%zu) < hsize (%zu) + dsize (%zu)", count, hsize, dsize);
+        LOG_ERR_HD(data, count, "data:");
         return;
     }
 
@@ -583,7 +584,7 @@ void handleUart(const uint8_t* data, size_t count)
     const size_t hsize = uart->hsize;
     const size_t dsize = ntohs(uart->dsize);
     const time_t tUnix = ntohll(uart->timestamp);
-    const uint32_t tUsec = ntohl(uart->nsec) / 1000;
+    const int32_t tUsec = (int32_t)(ntohl(uart->nsec) / 1000);
     const bool isIngress = (uart->ingress != 0);
 
     if (!(clientType & PHYOIP_CTROLE_SLAVE) && !isIngress)
@@ -598,6 +599,13 @@ void handleUart(const uint8_t* data, size_t count)
         LOG_ERR("server error: client 0x%04x can't receive ingress packet", (int)clientType);
         connState = CONN_ERROR; // to omit sending delist, so server logs an error
         terminateSignal = 1;
+    }
+
+    if (count < (hsize + dsize))
+    {
+        LOG_ERR("less data than expected in UART packet, size (%zu) < hsize (%zu) + dsize (%zu)", count, hsize, dsize);
+        LOG_ERR_HD(data, count, "data:");
+        return;
     }
 
     const char* tcol; // timestamp colour
@@ -625,10 +633,20 @@ void handleUart(const uint8_t* data, size_t count)
         resetCol = "";
     }
 
-    const char* tStr = "HH::MM::SS.mmm.uuu";
-    const char* dataStr = "#### DATA ####";
+    char tStr[30] = "HH:MM:SS.mmm.uuu";
+    const struct tm* tmp_tm = localtime(&tUnix);
+    if (tmp_tm)
+    {
+        volatile const struct tm tm = *tmp_tm;
+        const int ms = tUsec / 1000;
+        const int us = tUsec - (tUsec * 1000);
 
-    printf("%s %s %c %s %s%s\n", tcol, tStr, (isIngress ? 'i' : 'e'), dcol, dataStr, resetCol);
+        sprintf(tStr, "%02i:%02i:%02i.%03i.%03i", tm.tm_hour, tm.tm_min, tm.tm_sec, ms, us);
+    }
+
+    const std::string dataStr((const char*)data + hsize, (const char*)data + hsize + dsize);
+
+    printf("%s %s %c %s %s%s\n", tcol, tStr, (isIngress ? 'i' : 'e'), dcol, dataStr.c_str(), resetCol);
 }
 
 int sendPhyoip(uint8_t proto, const uint8_t* data, size_t count)
