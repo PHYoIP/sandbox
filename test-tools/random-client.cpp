@@ -257,7 +257,9 @@ int main(int argc, char** argv)
 void printHelp()
 {
     cout << "Usage:" << endl;
-    cout << "  " << "random-client" << " TYPE IPv4 PORT" << endl;
+    cout << "  "
+         << "random-client"
+         << " TYPE IPv4 PORT" << endl;
     cout << endl;
     cout << "Types (see phyoip/protocol/cmp.h Client Type):" << endl;
     cout << "  RW" << endl;
@@ -317,7 +319,11 @@ void task()
     case S_awaitAccept:
         if (connState == CONN_OK) { state = S_idle; }
         else if (connState == CONN_ERROR) { terminateSignal = 1; }
-        else if ((tNow - tAction) >= 10) { terminateSignal = 1; } // register timeout
+        else if ((tNow - tAction) >= 10)
+        {
+            LOG_WRN("server timeout (PHYOIP_CMP_ACK)");
+            terminateSignal = 1;
+        }
         break;
 
     case S_idle:
@@ -523,7 +529,9 @@ void handleCmp(const uint8_t* data, size_t count)
         connState = CONN_DELIST;
         terminateSignal = 1;
     }
-    else if (type == PHYOIP_CMP_XENV) { /* nop */ }
+    else if (type == PHYOIP_CMP_XENV)
+    { /* nop */
+    }
     else { LOG_WRN("dropping unknown CMP type 0x%02x", (int)type); }
 }
 
