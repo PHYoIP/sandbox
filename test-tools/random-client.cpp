@@ -372,16 +372,8 @@ void task()
 
     case S_send:
 
-        if ((clientType == PHYOIP_CT_RW) || //
-            (clientType == PHYOIP_CT_WOE))  //
-        {
-            err = sendUartRandAscii(Direction::egress);
-        }
-        else if ((clientType == PHYOIP_CT_GW) || //
-                 (clientType == PHYOIP_CT_WOI))  //
-        {
-            err = sendUartRandAscii(Direction::ingress);
-        }
+        if (clientType & PHYOIP_CTPERM_WE) { err = sendUartRandAscii(Direction::egress); }
+        else if (clientType & PHYOIP_CTPERM_WI) { err = sendUartRandAscii(Direction::ingress); }
         else { err = 0; }
 
         if (!err) { state = S_idle; }
@@ -617,14 +609,14 @@ void handleUart(const uint8_t* data, size_t count)
     const int32_t tUsec = (int32_t)(ntohl(uart->nsec) / 1000);
     const bool isIngress = (uart->ingress != 0);
 
-    if (!(clientType & PHYOIP_CTROLE_SLAVE) && !isIngress)
+    if (!(clientType & PHYOIP_CTPERM_RE) && !isIngress)
     {
         LOG_ERR("server error: client 0x%04x can't receive egress packet", (int)clientType);
         connState = CONN_ERROR; // to omit sending delist, so server logs an error
         terminateSignal = 1;
     }
 
-    if (!(clientType & PHYOIP_CTROLE_MASTER) && isIngress)
+    if (!(clientType & PHYOIP_CTPERM_RI) && isIngress)
     {
         LOG_ERR("server error: client 0x%04x can't receive ingress packet", (int)clientType);
         connState = CONN_ERROR; // to omit sending delist, so server logs an error
@@ -879,16 +871,8 @@ int sendConcatRandUart(uint16_t clientType)
 
     packet::Direction dir;
 
-    if ((clientType == PHYOIP_CT_RW) || //
-        (clientType == PHYOIP_CT_WOE))  //
-    {
-        dir = packet::Direction::egress;
-    }
-    else if ((clientType == PHYOIP_CT_GW) || //
-             (clientType == PHYOIP_CT_WOI))  //
-    {
-        dir = packet::Direction::ingress;
-    }
+    if (clientType & PHYOIP_CTPERM_WE) { dir = packet::Direction::egress; }
+    else if (clientType & PHYOIP_CTPERM_WI) { dir = packet::Direction::ingress; }
     else
     {
         LOG_WRN("can't complete %s, invalid client type: 0x%04x", UTIL__FUNCNAME__, clientType);
