@@ -224,7 +224,7 @@ int main(int argc, char** argv)
 
         if (!txCount) { UTIL_sleep_us(100); }
 
-#if 1 // testing send PHYOIP_CMP_DELIST on exit
+#if 0 // testing send PHYOIP_CMP_DELIST on exit
         if (connState == CONN_OK) { break; }
 #endif
     }
@@ -239,13 +239,22 @@ int main(int argc, char** argv)
     if (connState == CONN_OK)
     {
         int delistState = 0;
-
         while (delistState < 2)
         {
-            if (delistState == 0)
+            switch (delistState)
             {
-                constexpr uint8_t dbgString[] = "             CMP delist";
-                if (0 == sendCmp(PHYOIP_CMP_DELIST, dbgString, sizeof(dbgString))) { delistState = 1; }
+            case 0:
+                if (0 == sendCmp(PHYOIP_CMP_DELIST, NULL, 0)) { ++delistState; }
+                break;
+
+            case 1:
+                if (txCount == 0) { ++delistState; }
+                break;
+
+            default:
+                LOG_ERR("invalid delistState: %i", delistState);
+                UTIL_sleep_ms(1000);
+                break;
             }
 
             if (0 != taskSend(sockfd)) { return EC_ERROR; }
@@ -345,6 +354,12 @@ void task()
         {
             tAction = tNow;
             state = S_send;
+        }
+
+        if (connState == CONN_DELIST)
+        {
+            LOG_INF("server sent PHYOIP_CMP_DELIST");
+            terminateSignal = 1;
         }
 
         if (peerInfoRequested)
@@ -471,7 +486,7 @@ void handleReceivedData(const uint8_t* data, size_t count)
 
     for (size_t i = 0; i < PHYOIP_HDR_IDENTIFIER_SIZE; ++i)
     {
-        if (hdr->identifier[i] != phyoiphdrIdentifier[i])
+        if ((uint8_t)(hdr->identifier[i]) != phyoiphdrIdentifier[i])
         {
             LOG_WRN_HD(data, count, "dropping non PHYoIP packet");
             return;
@@ -537,14 +552,8 @@ void handleCmp(const uint8_t* data, size_t count)
     else if (type == PHYOIP_CMP_PEERINFO) { handleCmpPeerInfo(data + hsize, count - hsize); }
     else if (type == PHYOIP_CMP_REGISTER) { LOG_WRN("client can't handle PHYOIP_CMP_REGISTER"); }
     else if (type == PHYOIP_CMP_ACK) { handleCmpAck(data + hsize, count - hsize); }
-    else if (type == PHYOIP_CMP_DELIST)
-    {
-        connState = CONN_DELIST;
-        terminateSignal = 1;
-    }
-    else if (type == PHYOIP_CMP_XENV)
-    { /* nop */
-    }
+    else if (type == PHYOIP_CMP_DELIST) { connState = CONN_DELIST; }
+    else if (type == PHYOIP_CMP_XENV) { (void)0; /* NOP */ }
     else { LOG_WRN("dropping unknown CMP type 0x%02x", (int)type); }
 }
 
@@ -681,7 +690,7 @@ int sendPhyoip(uint8_t proto, const uint8_t* data, size_t count)
     constexpr uint8_t dataoffs = sizeof(struct phyoiphdr);
 
     struct phyoiphdr* const hdr = (struct phyoiphdr*)(txBuffer);
-    for (size_t i = 0; i < PHYOIP_HDR_IDENTIFIER_SIZE; ++i) { hdr->identifier[i] = phyoiphdrIdentifier[i]; }
+    for (size_t i = 0; i < PHYOIP_HDR_IDENTIFIER_SIZE; ++i) { hdr->identifier[i] = (char)phyoiphdrIdentifier[i]; }
     hdr->vermaj = PHYOIP_PROTOCOL_VERSION_MAJ;
     hdr->vermin = PHYOIP_PROTOCOL_VERSION_MIN;
     hdr->hsize = dataoffs;
@@ -700,7 +709,7 @@ int sendPhyoip(uint8_t proto, const uint8_t* data, size_t count)
 
     txCount = dataoffs + count;
 
-    if (proto != PHYOIP_PROTO_UART || 1) { LOG_DBG_HD(txBuffer, txCount, "sendPhyoip():"); }
+    if (proto != PHYOIP_PROTO_UART) { LOG_DBG_HD(txBuffer, txCount, "sendPhyoip():"); }
 
     return 0;
 }
@@ -851,7 +860,7 @@ static void appendRandString(std::vector<uint8_t>& buffer, size_t minLength, siz
 int sendUartRandAscii(const Direction& dir)
 {
     static uint64_t msgid = 100;
-    const std::string base = '$' + std::to_string(msgid) + ';';
+    const std::string base = '$' + std::to_string(msgid++) + ';';
 
     std::vector<uint8_t> buffer(base.begin(), base.end());
     appendRandString(buffer, 5, 25);
@@ -907,7 +916,7 @@ int sendConcatRandUart(uint16_t clientType)
     }
 
     txCount = (size_t)offs;
-    LOG_DBG_HD(txBuffer, txCount, "txBuffer:");
+    // LOG_DBG_HD(txBuffer, txCount, "txBuffer:");
     return 0;
 }
 
