@@ -1,6 +1,6 @@
 /*
 author          Oliver Blaser
-date            16.03.2026
+date            12.04.2026
 copyright       GPL-3.0 - Copyright (c) 2026 Oliver Blaser
 */
 
@@ -13,6 +13,7 @@ copyright       GPL-3.0 - Copyright (c) 2026 Oliver Blaser
 #include <vector>
 
 #include "common/ansi-esc.h"
+#include "common/packet.h"
 #include "common/socket.h"
 #include "common/windows.h"
 #include "common/winsock.h"
@@ -115,6 +116,7 @@ static int sendCmpRegister(uint16_t clientType);
 static int sendCmpPeerInfo();
 static int sendUart(const uint8_t* data, size_t count, const Direction& dir);
 static int sendUartRandAscii(const Direction& dir);
+static int sendConcatRandUart(uint16_t clientType);
 
 
 
@@ -133,7 +135,7 @@ int main(int argc, char** argv)
     // arg parsing
     //
 
-    if (argc != 4)
+    if (argc < 4)
     {
         printHelp();
         return EC_ERROR;
@@ -192,6 +194,9 @@ int main(int argc, char** argv)
 #endif
     }
     while (err && ((errno == EINPROGRESS) || (errno == EALREADY)));
+
+    if ((std::string(argv[argc - 1]) == "WSL") && (errno == 106)) { err = 0; } // see https://github.com/microsoft/WSL/issues/2949
+
     if (err)
     {
         LOG_ERR_SOCKET("connect() failed");
@@ -317,7 +322,15 @@ void task()
         break;
 
     case S_awaitAccept:
-        if (connState == CONN_OK) { state = S_idle; }
+        if (connState == CONN_OK)
+        {
+            err = sendConcatRandUart(clientType);
+            if (!err)
+            {
+                tAction = tNow;
+                state = S_idle;
+            }
+        }
         else if (connState == CONN_ERROR) { terminateSignal = 1; }
         else if ((tNow - tAction) >= 10)
         {
@@ -816,28 +829,86 @@ int sendUart(const uint8_t* data, size_t count, const Direction& dir)
     return sendPhyoip(PHYOIP_PROTO_UART, buffer.data(), buffer.size());
 }
 
-int sendUartRandAscii(const Direction& dir)
+static void appendRandString(std::vector<uint8_t>& buffer, size_t minLength, size_t maxLength)
 {
     constexpr uint8_t alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
                                    "abcdefghijklmnopqrstuvwxyz"
                                    "0123456789"
-                                   ",;.:-_=";
+                                   ";;;;;;;;;;"
+                                   ",.:-_=+-*/";
 
-    static uint64_t msgid = 100;
-    const std::string base = '$' + std::to_string(msgid) + ';';
+    size_t n;
+    if ((int)(maxLength - minLength) > 0) { n = minLength + (rand() % (int)(maxLength - minLength)); }
+    else { n = minLength; }
 
-    std::vector<uint8_t> buffer(base.begin(), base.end());
-
-    const size_t n = 5 + (rand() % 20);
     for (size_t i = 0; i < n; ++i)
     {
         const int idx = (rand() % (sizeof(alphabet) - 1)); // don't include the null terminator of the alphabet
         buffer.push_back(alphabet[idx]);
     }
+}
 
+int sendUartRandAscii(const Direction& dir)
+{
+    static uint64_t msgid = 100;
+    const std::string base = '$' + std::to_string(msgid) + ';';
+
+    std::vector<uint8_t> buffer(base.begin(), base.end());
+    appendRandString(buffer, 5, 25);
     buffer.push_back('\n');
 
     return sendUart(buffer.data(), buffer.size(), dir);
+}
+
+int sendConcatRandUart(uint16_t clientType)
+{
+    if (txCount)
+    {
+        LOG_ERR("last send not completed");
+        return -(__LINE__);
+    }
+
+    packet::Direction dir;
+
+    if ((clientType == PHYOIP_CT_RW) || //
+        (clientType == PHYOIP_CT_WOE))  //
+    {
+        dir = packet::Direction::egress;
+    }
+    else if ((clientType == PHYOIP_CT_GW) || //
+             (clientType == PHYOIP_CT_WOI))  //
+    {
+        dir = packet::Direction::ingress;
+    }
+    else
+    {
+        LOG_WRN("can't complete %s, invalid client type: 0x%04x", UTIL__FUNCNAME__, clientType);
+        return 0;
+    }
+
+    ssize_t offs = 0;
+
+    const size_t n = 3;
+    for (size_t i = 0; i < n; ++i)
+    {
+        const std::string base = "$concatenated;" + std::to_string(i + 1) + '/' + std::to_string(n) + ';';
+        std::vector<uint8_t> buffer(base.begin(), base.end());
+        appendRandString(buffer, 3, 10);
+        buffer.push_back('\n');
+
+        const ssize_t res = packet::serialise::uart(txBuffer + offs, (SIZEOF_ARRAY(txBuffer) - offs), packet::Uart(buffer, dir));
+        if (res < 0)
+        {
+            LOG_ERR("%s packet %zu does not fit into txBuffer[%zu]", UTIL__FUNCNAME__, i, SIZEOF_ARRAY(txBuffer));
+            exit(1);
+        }
+
+        offs += res;
+    }
+
+    txCount = (size_t)offs;
+    LOG_DBG_HD(txBuffer, txCount, "txBuffer:");
+    return 0;
 }
 
 
