@@ -117,6 +117,7 @@ static int sendCmpPeerInfo();
 static int sendUart(const uint8_t* data, size_t count, const Direction& dir);
 static int sendUartRandAscii(const Direction& dir);
 static int sendConcatRandUart(uint16_t clientType);
+static void printUartPacket(bool received, const uint8_t* data);
 
 
 
@@ -312,6 +313,7 @@ void task()
     };
 
     static int state = 0;
+    static time_t sendDelay = 1;
     static time_t tAction = 0;
 
     int err;
@@ -350,9 +352,10 @@ void task()
 
     case S_idle:
 
-        if ((tNow - tAction) >= 2)
+        if ((tNow - tAction) >= sendDelay)
         {
             tAction = tNow;
+            sendDelay = 1 + (rand() % 4);
             state = S_send;
         }
 
@@ -605,8 +608,6 @@ void handleUart(const uint8_t* data, size_t count)
     const struct phyoip_uarthdr* const uart = (const struct phyoip_uarthdr*)(data);
     const size_t hsize = uart->hsize;
     const size_t dsize = ntohs(uart->dsize);
-    const time_t tUnix = ntohll(uart->timestamp);
-    const int32_t tUsec = (int32_t)(ntohl(uart->nsec) / 1000);
     const bool isIngress = (uart->ingress != 0);
 
     if (!(clientType & PHYOIP_CTPERM_RE) && !isIngress)
@@ -630,45 +631,7 @@ void handleUart(const uint8_t* data, size_t count)
         return;
     }
 
-    const char* tcol; // timestamp colour
-    const char* dcol; // data colour
-    const char* resetCol;
-    if (ansi::escEnabled())
-    {
-        if (isIngress)
-        {
-            tcol = "\033[39;48;5;120m";
-            dcol = "\033[38;5;120;49m";
-            resetCol = "\033[39m";
-        }
-        else
-        {
-            tcol = "\033[39;48;5;210m";
-            dcol = "\033[38;5;210;49m";
-            resetCol = "\033[39m";
-        }
-    }
-    else
-    {
-        tcol = "";
-        dcol = "";
-        resetCol = "";
-    }
-
-    char tStr[30] = "HH:MM:SS.mmm.uuu";
-    const struct tm* tmp_tm = localtime(&tUnix);
-    if (tmp_tm)
-    {
-        volatile const struct tm tm = *tmp_tm;
-        const int ms = tUsec / 1000;
-        const int us = tUsec - (tUsec * 1000);
-
-        sprintf(tStr, "%02i:%02i:%02i.%03i.%03i", tm.tm_hour, tm.tm_min, tm.tm_sec, ms, us);
-    }
-
-    const std::string dataStr((const char*)data + hsize, (const char*)data + hsize + dsize);
-
-    printf("%s %s %c %s %s%s\n", tcol, tStr, (isIngress ? 'i' : 'e'), dcol, dataStr.c_str(), resetCol);
+    printUartPacket(true, data);
 }
 
 int sendPhyoip(uint8_t proto, const uint8_t* data, size_t count)
@@ -702,6 +665,8 @@ int sendPhyoip(uint8_t proto, const uint8_t* data, size_t count)
     txCount = dataoffs + count;
 
     if (proto != PHYOIP_PROTO_UART) { LOG_DBG_HD(txBuffer, txCount, "sendPhyoip():"); }
+
+    if (proto == PHYOIP_PROTO_UART) { printUartPacket(false, data); }
 
     return 0;
 }
@@ -851,8 +816,10 @@ static void appendRandString(std::vector<uint8_t>& buffer, size_t minLength, siz
 
 int sendUartRandAscii(const Direction& dir)
 {
-    static uint64_t msgid = 100;
+    static uint64_t msgid = 0;
+    if (msgid == 0) { msgid = 10 * (10 + (rand() % 90)); }
     const std::string base = '$' + std::to_string(msgid++) + ';';
+    if (msgid >= 1000) { msgid = 100; }
 
     std::vector<uint8_t> buffer(base.begin(), base.end());
     appendRandString(buffer, 5, 25);
@@ -902,6 +869,73 @@ int sendConcatRandUart(uint16_t clientType)
     txCount = (size_t)offs;
     // LOG_DBG_HD(txBuffer, txCount, "txBuffer:");
     return 0;
+}
+
+void printUartPacket(bool received, const uint8_t* data)
+{
+    const struct phyoip_uarthdr* const uart = (const struct phyoip_uarthdr*)(data);
+    const size_t hsize = uart->hsize;
+    const size_t dsize = ntohs(uart->dsize);
+    const time_t tUnix = ntohll(uart->timestamp);
+    const int32_t tUsec = ((int32_t)ntohl(uart->nsec) / 1000);
+    const bool isIngress = (uart->ingress != 0);
+
+    const char* tcol; // timestamp colour
+    const char* dcol; // data colour
+    const char* resetCol;
+    if (ansi::escEnabled())
+    {
+        if (isIngress)
+        {
+            if (received)
+            {
+                tcol = "\033[39;48;5;120m";
+                dcol = "\033[38;5;120;49m";
+            }
+            else
+            {
+                tcol = "\033[30;48;5;28m";
+                dcol = "\033[38;5;28;49m";
+            }
+        }
+        else
+        {
+            if (received)
+            {
+                tcol = "\033[39;48;5;210m";
+                dcol = "\033[38;5;210;49m";
+            }
+            else
+            {
+                tcol = "\033[90;48;5;88m";
+                dcol = "\033[38;5;88;49m";
+            }
+        }
+
+        resetCol = "\033[39m";
+    }
+    else
+    {
+        tcol = "";
+        dcol = "";
+        resetCol = "";
+    }
+
+    char tStr[30] = "HH:MM:SS.mmm.uuu";
+    const struct tm* tmp_tm = localtime(&tUnix);
+    if (tmp_tm)
+    {
+        volatile const struct tm tm = *tmp_tm;
+        const int ms = tUsec / 1000;
+        const int us = tUsec - (ms * 1000);
+
+        sprintf(tStr, "%02i:%02i:%02i.%03i.%03i", tm.tm_hour, tm.tm_min, tm.tm_sec, ms, us);
+    }
+
+    std::string dataStr((const char*)data + hsize, (const char*)data + hsize + dsize);
+    if (dataStr.back() == '\n') { dataStr.pop_back(); }
+
+    printf("%s %s %c %s %s%s\n", tcol, tStr, (isIngress ? 'i' : 'e'), dcol, dataStr.c_str(), resetCol);
 }
 
 
