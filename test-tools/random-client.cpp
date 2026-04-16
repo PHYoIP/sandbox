@@ -1,6 +1,6 @@
 /*
 author          Oliver Blaser
-date            12.04.2026
+date            16.04.2026
 copyright       GPL-3.0 - Copyright (c) 2026 Oliver Blaser
 */
 
@@ -315,6 +315,7 @@ void task()
     static int state = 0;
     static time_t sendDelay = 1;
     static time_t tAction = 0;
+    static time_t tRegistered = 0;
 
     int err;
     const time_t tNow = time(NULL);
@@ -339,6 +340,7 @@ void task()
             if (!err)
             {
                 tAction = tNow;
+                tRegistered = tNow;
                 state = S_idle;
             }
         }
@@ -357,6 +359,12 @@ void task()
             tAction = tNow;
             sendDelay = 1 + (rand() % 4);
             state = S_send;
+        }
+
+        if (tRegistered && ((tNow - tRegistered) >= 10) && !txCount)
+        {
+            err = sendCmp(PHYOIP_CMP_REQPEERINFO, NULL, 0);
+            if (!err) { tRegistered = 0; }
         }
 
         if (connState == CONN_DELIST)
@@ -572,7 +580,7 @@ void handleCmpPeerInfo(const uint8_t* data, size_t count)
 
     LOG_INF("peer info, proto: 0x%02x, supplier: 0x%04x", (int)proto, (int)supplier);
     LOG_INF("name:     %s", (data + nameoffs));
-    LOG_INF("version:  %i.%i %s", (int)vMaj, (int)vMin, (veroffs ? (char*)(data + veroffs) : ""));
+    LOG_INF("version:  %i.%i \"%s\"", (int)vMaj, (int)vMin, (veroffs ? (char*)(data + veroffs) : ""));
     if (descoffs) { LOG_INF("descr:    %s", (data + descoffs)); }
 }
 
@@ -817,9 +825,9 @@ static void appendRandString(std::vector<uint8_t>& buffer, size_t minLength, siz
 int sendUartRandAscii(const Direction& dir)
 {
     static uint64_t msgid = 0;
-    if (msgid == 0) { msgid = 10 * (10 + (rand() % 90)); }
+    if (msgid == 0) { msgid = 10 * (100 + (rand() % 900)); }
     const std::string base = '$' + std::to_string(msgid++) + ';';
-    if (msgid >= 1000) { msgid = 100; }
+    if (msgid >= 10000) { msgid = 1000; }
 
     std::vector<uint8_t> buffer(base.begin(), base.end());
     appendRandString(buffer, 5, 25);
@@ -894,8 +902,9 @@ void printUartPacket(bool received, const uint8_t* data)
             }
             else
             {
-                tcol = "\033[30;48;5;28m";
+                // tcol = "\033[30;48;5;28m";
                 dcol = "\033[38;5;28;49m";
+                tcol = dcol;
             }
         }
         else
@@ -907,8 +916,9 @@ void printUartPacket(bool received, const uint8_t* data)
             }
             else
             {
-                tcol = "\033[90;48;5;88m";
+                // tcol = "\033[90;48;5;88m";
                 dcol = "\033[38;5;88;49m";
+                tcol = dcol;
             }
         }
 
