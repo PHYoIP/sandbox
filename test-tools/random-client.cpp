@@ -1,6 +1,6 @@
 /*
 author          Oliver Blaser
-date            16.04.2026
+date            18.04.2026
 copyright       GPL-3.0 - Copyright (c) 2026 Oliver Blaser
 */
 
@@ -93,7 +93,7 @@ static int connState;
 static int terminateSignal;
 static uint8_t rxBuffer[1024];
 static uint8_t txBuffer[1024];
-static size_t txCount;
+static size_t txCount, rxIdx;
 static bool peerInfoRequested;
 
 
@@ -105,7 +105,8 @@ static uint16_t atoct(const std::string& str);
 static void task();
 static int taskReceive(const sockfd_t sockfd);
 static int taskSend(const sockfd_t sockfd);
-static void handleReceivedData(const uint8_t* data, size_t count);
+static void handleReceivedChunk(const uint8_t* data, size_t count);
+static void handleReceivedPacket(const uint8_t* data, size_t count);
 static void handleCmp(const uint8_t* data, size_t count);
 static void handleCmpPeerInfo(const uint8_t* data, size_t count);
 static void handleCmpAck(const uint8_t* data, size_t count);
@@ -213,6 +214,7 @@ int main(int argc, char** argv)
 
     connState = CONN_REGISTER;
     terminateSignal = 0;
+    rxIdx = 0;
     txCount = 0;
     peerInfoRequested = false;
 
@@ -400,7 +402,15 @@ void task()
 
 int taskReceive(const sockfd_t sockfd)
 {
-    const ssize_t res = recv(sockfd, (char*)rxBuffer, sizeof(rxBuffer), 0);
+    uint8_t buffer[512];
+
+    const ssize_t res = recv(sockfd, (char*)buffer,
+#if 0 // testing chunk parser
+                             (size_t)(5 + (rand() % 10)),
+#else
+                             sizeof(buffer),
+#endif
+                             0);
     if (res == 0)
     {
 #if 0 
@@ -431,7 +441,7 @@ int taskReceive(const sockfd_t sockfd)
             return -(__LINE__);
         }
     }
-    else { handleReceivedData(rxBuffer, (size_t)res); }
+    else { handleReceivedChunk(buffer, (size_t)res); }
 
     return 0;
 }
@@ -440,7 +450,6 @@ int taskSend(const sockfd_t sockfd)
 {
     static size_t txIdx = 0;
 
-    // transmit
     if (txCount)
     {
         const ssize_t res = send(sockfd, (char*)txBuffer + txIdx, txCount, 0); // on MSW `txCount` gets implicitly cast to `int`
@@ -472,12 +481,50 @@ int taskSend(const sockfd_t sockfd)
             txCount -= n;
         }
     }
-    else { txIdx = 0; }
+
+    if (!txCount) { txIdx = 0; }
 
     return 0;
 }
 
-void handleReceivedData(const uint8_t* data, size_t count)
+void handleReceivedChunk(const uint8_t* data, size_t count)
+{
+    // LOG_DBG_HD(data, count, "received chunk:");
+
+    const uint8_t* p = data;
+
+    while (p < (data + count))
+    {
+        if (rxIdx >= SIZEOF_ARRAY(rxBuffer))
+        {
+            LOG_ERR("receive buffer overflow");
+            return;
+        }
+
+        rxBuffer[rxIdx++] = *(p++);
+
+
+
+        if (rxIdx == sizeof(struct phyoiphdr))
+        {
+            const struct phyoiphdr* const hdr = (const struct phyoiphdr*)(rxBuffer);
+            if (!packet::isCompatible(hdr))
+            {
+                LOG_ERR("received incompatible packet (v%i.%i)", (int)(hdr->vermaj), (int)(hdr->vermin));
+                LOG_DBG_HD(rxBuffer, rxIdx, "rx buffer:");
+                exit(1);
+            }
+        }
+
+        if ((rxIdx >= sizeof(struct phyoiphdr)) && (rxIdx == packet::size(rxBuffer, rxIdx)))
+        {
+            handleReceivedPacket(rxBuffer, rxIdx);
+            rxIdx = 0;
+        }
+    }
+}
+
+void handleReceivedPacket(const uint8_t* data, size_t count)
 {
     if (count < sizeof(struct phyoiphdr))
     {
@@ -814,6 +861,12 @@ static void appendRandString(std::vector<uint8_t>& buffer, size_t minLength, siz
     size_t n;
     if ((int)(maxLength - minLength) > 0) { n = minLength + (rand() % (int)(maxLength - minLength)); }
     else { n = minLength; }
+
+#if 0
+    static size_t dbg = 0;
+    n = dbg++;
+    if (dbg > 25) { dbg = 5; }
+#endif
 
     for (size_t i = 0; i < n; ++i)
     {
