@@ -1,6 +1,6 @@
 /*
 author          Oliver Blaser
-date            18.04.2026
+date            09.11.2026
 copyright       GPL-3.0 - Copyright (c) 2026 Oliver Blaser
 */
 
@@ -15,6 +15,7 @@ copyright       GPL-3.0 - Copyright (c) 2026 Oliver Blaser
 #include "common/ansi-esc.h"
 #include "common/packet.h"
 #include "common/socket.h"
+#include "common/string.h"
 #include "common/windows.h"
 #include "common/winsock.h"
 #include "util/macros.h"
@@ -274,9 +275,7 @@ int main(int argc, char** argv)
 void printHelp()
 {
     cout << "Usage:" << endl;
-    cout << "  "
-         << "random-client"
-         << " TYPE IPv4 PORT" << endl;
+    cout << "  " << "random-client" << " TYPE IPv4 PORT" << endl;
     cout << endl;
     cout << "Types (see phyoip/protocol/cmp.h Client Type):" << endl;
     cout << "  RW" << endl;
@@ -995,10 +994,16 @@ void printUartPacket(bool received, const uint8_t* data)
         sprintf(tStr, "%02i:%02i:%02i.%03i.%03i", tm.tm_hour, tm.tm_min, tm.tm_sec, ms, us);
     }
 
-    std::string dataStr((const char*)data + hsize, (const char*)data + hsize + dsize);
-    if (dataStr.back() == '\n') { dataStr.pop_back(); }
+    const std::string dataStr((const char*)data + hsize, (const char*)data + hsize + dsize);
+    std::string printStr;
+    printStr.reserve(dataStr.size() + 30);
+    for (const char& c : dataStr)
+    {
+        if (comm::isPrint(c)) { printStr.push_back(c); }
+        else { printStr += '[' + comm::toUpper_ascii(comm::toHexStr((uint8_t)c)) + "h]"; }
+    }
 
-    printf("%s %s %c %s %s%s\n", tcol, tStr, (isIngress ? 'i' : 'e'), dcol, dataStr.c_str(), resetCol);
+    printf("%s %s %c %s %s%s\n", tcol, tStr, (isIngress ? 'i' : 'e'), dcol, printStr.c_str(), resetCol);
 }
 
 
