@@ -145,7 +145,8 @@ int main(int argc, char** argv)
     }
 
     clientType = atoct(argv[1]);
-    const uint16_t port = std::atoi(argv[3]);
+    uint16_t port = std::atoi(argv[3]);
+    if (!port) { port = PHYOIP_DEFAULT_PORT; }
     struct sockaddr_in hostaddr;
     memset(&hostaddr, 0, sizeof(hostaddr));
     hostaddr.sin_family = AF_INET;
